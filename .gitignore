@@ -1,0 +1,44 @@
+# Credentials and machine-local configuration
+.env
+.env.*
+!.env.example
+.aws/
+.ssh/
+.netrc
+.npmrc
+.pypirc
+*.pem
+*.key
+*.pfx
+*.p12
+id_rsa
+id_ed25519
+
+# Local cluster operations and coursework
+/.rectiger-*
+/.hyperv-*
+/slurm_manual.md
+/理论课-大作业要求.pdf
+/RecTIGER/train_a800.sbatch
+
+# Datasets and derived artifacts; keep preparation notebooks and data docs
+/RecTIGER/data/**
+!/RecTIGER/data/*/
+!/RecTIGER/data/README.md
+!/RecTIGER/data/*/*.ipynb
+/RecTIGER/runs/
+*.log
+slurm-*.out
+slurm-*.err
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+
+# Local development files
+.venv/
+venv/
+.vscode/
+.pytest_cache/
+__pycache__/
+.ipynb_checkpoints/

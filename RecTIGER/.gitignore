@@ -1,0 +1,12 @@
+.ipynb_checkpoints/
+*.xlsx
+.idea/
+__pycache__/
+.DS_Store
+*.pyc
+figure/
+doc/
+model/
+pretrained/
+/data/Grocery_and_Gourmet_Food/raw/
+search.py
