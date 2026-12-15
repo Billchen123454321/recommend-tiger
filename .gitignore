@@ -19,6 +19,8 @@ id_ed25519
 /.hyperv-*
 /slurm_manual.md
 /理论课-大作业要求.pdf
+/TIGER序列推荐复现实验报告*.docx
+~$*.docx
 /RecTIGER/train_a800.sbatch
 
 # Datasets and derived artifacts; keep preparation notebooks and data docs
