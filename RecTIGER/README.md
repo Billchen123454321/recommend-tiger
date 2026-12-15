@@ -1,157 +1,147 @@
+# 在 ReChorus 中复现六组序列推荐实验
 
+[实验结果与验证曲线](../README.md)　[Windows PowerShell 命令](RECHORUS-运行说明.md)
 
-# RecTIGER: ReChorus 框架下的 TIGER 模型复现
+以下命令使用 Bash，在同一个终端依次执行。只跑 SASRec 或 GRU4Rec 时，完成第 1、2 步即可跳到第 4 步。已有两套数据划分和对应的 `item_codes_rqvae.npy` 时，可以直接从第 1 步进入第 4 步。
 
-[![Python Version](https://img.shields.io/badge/python-3.10-blue)]()
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
-[![Framework: ReChorus](https://img.shields.io/badge/Framework-ReChorus_2.0-red)](https://github.com/THUwangcy/ReChorus)
-[![Paper: NeurIPS 2023](https://img.shields.io/badge/Paper-TIGER-green)](https://arxiv.org/abs/2305.05065)
-
-
-
-## 📖 简介
-
-**RecTIGER** 是基于清华大学 [ReChorus 2.0](https://github.com/THUwangcy/ReChorus) 框架扩展的推荐系统研究项目。本项目的主要目标是复现 NeurIPS 2023 论文 **"Recommender Systems with Generative Retrieval" (TIGER)**，将生成式检索范式（Generative Retrieval）引入到通用的序列推荐框架中。
-
-不同于传统的“召回+排序”或基于 MIPS 的向量检索，TIGER 将推荐任务重构为 **Seq2Seq 的生成任务**。模型通过学习物品的 **Semantic ID（语义 ID）**，利用 Transformer 解码器自回归地生成用户下一时刻可能交互物品的 ID 序列。
-
-本项目保留了 TIGER 语义索引的核心特性，同时无缝接入 ReChorus 的数据管道、训练器和评估模块，并添加了 **Label Smoothing** 等优化策略。
-
-![TIGER原理框架](./docs/_static/TIGER.png)
-## ✨ 核心亮点
-
-*   **无缝集成**：基于 ReChorus 的 `Reader/Runner/Model` 模块化架构重构，复用框架的高效数据加载与 Top-K 评估流程。
-*   **语义 ID 适配**：实现了 `TIGERReader`，支持自动加载离线生成的 RQ-VAE 编码文件（`.npy`），并支持缺失编码时的确定性 ID 降级策略。
-*   **生成式检索实现**：基于 HuggingFace `T5ForConditionalGeneration` 实现了 `TIGER` 模型类，支持 Encoder-Decoder 架构训练与 Beam Search 推理。
-*   **性能优化**：
-    *   在解码阶段引入 **Label Smoothing** 正则化，缓解在稀疏数据集上的过拟合问题。
-    *   支持 `corpus.item_codes` 的延迟加载机制，避免修改原始数据管道。
-
-## 📂 项目结构
-
-```text
-src/
-├── models/                  #包含ReChorus原生模型
-│   └── sequential/
-│       └── TIGER.py         # TIGER 模型核心实现 (继承自 SequentialModel)
-├── helpers/
-│   ├── TIGERReader.py       # 专用数据读取器，处理语义 ID (.npy) 加载与映射
-│   ├── TIGERRunner.py       # 专用运行器，保留生成任务扩展接口
-│   └── ... (ReChorus base files)
-├── main.py                  # 统一入口
-└── ...
-data/
-├── Grocery_and_Gourmet_Food/ #本实验使用数据集
-└──MovieLens_1M/
-   └──ML_1MTOPK/              #本实验使用数据集
-```
-
-## 🚀 快速开始
-
-### 1. 环境准备
-
-本项目依赖 PyTorch 与 Transformers 库。
+## 1. 安装环境
 
 ```bash
-#下载项目
-git clone git@github.com:2323top/RecTIGER.git
-
-# 安装依赖
-pip install -r requirements.txt
-# 额外确保安装了 transformers
-pip install transformers
+git clone https://github.com/Billchen123454321/recommend-tiger.git
+cd recommend-tiger/RecTIGER
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
 ```
 
-### 2. 数据准备
+后续工作目录均为 `RecTIGER/`。依赖文件适用于 Python 3.11 或 3.12。使用 GPU 时，最后一条命令应显示 `True`。CPU 也能运行，逐个候选计算 TIGER 分数会耗时较长。
 
-请遵循 ReChorus 的标准数据格式（csv/txt），将数据放置在 `data/<DatasetName>/` 目录下。（本项目已配置好，可直接使用，无需额外运行）
-
-**关于语义 ID (Semantic IDs):**
-TIGER 依赖 RQ-VAE 生成的离散码本作为物品 ID。
-*   **推荐方式**：将离线生成的 RQ-VAE 编码保存为 `.npy` 文件（例如 `item_codes.npy`），放置在数据集目录下。`TIGERReader` 会自动发现并加载。
-*   **降级方式**：如果未提供 `.npy` 文件，`TIGERReader` 将根据 `codebook_k` 和 `num_codebooks` 自动生成确定性的伪语义编码，以保证代码可运行（仅用于调试流程，无语义增益）。
-
-### 3. 运行训练
-
-使用命令行参数直接启动训练，以下是在 Amazon Grocery 数据集上的示例命令：
+正式训练使用 Python 3.12.7、PyTorch 2.5.1+cu124、Transformers 4.57.1、NumPy 2.2.6、pandas 2.3.2、SciPy 1.16.3 和 scikit-learn 1.7.2。若要匹配服务器环境，在 Python 3.12 虚拟环境中用下列命令替代上面的依赖安装步骤。`requirements.txt` 中的 NumPy 和 pandas 版本较新。
 
 ```bash
-# 切换到项目入口目录
-cd src
-
-# windows上运行
-python main.py --model_name TIGER --emb_size 64 --lr 1e-3 --l2 1e-6 --dataset Grocery_and_Gourmet_Food --gpu 0 --num_workers 0 --regenerate 1
-
-# linux上运行
-python main.py --model_name TIGER --emb_size 64 --lr 1e-3 --l2 1e-6 --dataset Grocery_and_Gourmet_Food --gpu 0 --regenerate 1
-
-#以上是原项目复现版本，以下为我们加入平滑项后的改进版本(linux)
-python main.py --model_name TIGER --emb_size 64 --lr 1e-3 --l2 1e-6 --dataset Grocery_and_Gourmet_Food --gpu 0 --label_smoothing 0.2
-
-# 改进版本（windows）
-python main.py --model_name TIGER --emb_size 64 --lr 1e-3 --l2 1e-6 --dataset Grocery_and_Gourmet_Food --gpu 0 --label_smoothing 0.2 --num_workers 0
+python -m pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cu124
+python -m pip install transformers==4.57.1 numpy==2.2.6 pandas==2.3.2 \
+    scipy==1.16.3 scikit-learn==1.7.2 PyYAML==6.0.2 tqdm==4.67.1
 ```
 
-## 🧠 模型详解
+## 2. 下载固定的数据划分
 
-### TIGER (Transformer Index for GEnerative Recommenders)
+下表的行数按原始文件统计。序列模型会跳过没有历史的交互。数据文件使用制表符分隔，验证集和测试集的 `neg_items` 列保存固定候选。重新采样会改变评估结果。
 
-TIGER 的工作流程分为两阶段：
+| 数据集与来源 | `--dataset` | 物品数 | 训练行数 | 验证行数 | 测试行数 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| [Grocery](https://github.com/THUwangcy/ReChorus/tree/c164ec4303cc20ddcfbd1b57de366a481811d1e5/data/Grocery_and_Gourmet_Food) | `Grocery_and_Gourmet_Food` | 8,713 | 121,892 | 14,681 | 14,681 |
+| [MovieLens 1M Top-K](https://github.com/2323top/RecTIGER/tree/bae965a6cf8b1cc0f4f9b10f4689fdcfce0f0d87/data/MovieLens_1M/ML_1MTOPK) | `MovieLens_1M/ML_1MTOPK` | 3,125 | 568,761 | 2,562 | 2,874 |
 
-1.  **Semantic ID 生成 (离线)**:
-    利用 **RQ-VAE (Residual-Quantized Variational AutoEncoder)** 对物品的文本内容（标题、描述等）进行编码。通过残差量化，每个物品被映射为一个由 $m$ 个离散码字组成的元组 $(c_1, c_2, ..., c_m)$。
+以下命令使用 `curl` 下载两套划分和电影编号映射。已有同名文件时会覆盖，请在新克隆的目录执行。
 
-2.  **生成式检索 (在线)**:
-    *   **Encoder**: 将用户交互历史中的物品替换为对应的 Semantic ID 序列，输入 Transformer 编码器。
-    *   **Decoder**: 基于编码器的上下文，预测用户下一个交互物品的 Semantic ID。
-    *   **Inference**: 使用 Beam Search 生成概率最高的 $K$ 个语义 ID 序列，并通过前缀匹配检索回原始物品。
+```bash
+grocery=data/Grocery_and_Gourmet_Food
+movie=data/MovieLens_1M/ML_1MTOPK
+rechorus=https://raw.githubusercontent.com/THUwangcy/ReChorus/c164ec4303cc20ddcfbd1b57de366a481811d1e5
+rectiger=https://raw.githubusercontent.com/2323top/RecTIGER/bae965a6cf8b1cc0f4f9b10f4689fdcfce0f0d87
+mkdir -p "$grocery" "$movie"
+for split in train dev test; do
+    curl -fL "$rechorus/$grocery/$split.csv" -o "$grocery/$split.csv"
+    curl -fL "$rectiger/$movie/$split.csv" -o "$movie/$split.csv"
+done
+curl -fL "$rectiger/$movie/item2newid.json" -o "$movie/item2newid.json"
+```
 
-### 改进点：Label Smoothing
+## 3. 为 TIGER 生成语义 ID
 
-观察到 TIGER 训练中存在缓慢收敛的情况，参考 Transformer 等序列任务常用的 Label Smoothing（LS），我们尝试在 decoder 端对目标分布做平滑，缓解过拟合并加快收敛。
-我们将 decoder 目标分布从 one-hot y平滑为 ：
+### 对齐物品文本
 
-$$
-\mathbf{y}^{\text{(ls)}} = (1 - \epsilon) \cdot \mathbf{y} + \epsilon \cdot \frac{1}{V}
-$$
+Grocery 使用 Amazon 2014 的 5-core 评论和商品元数据。脚本根据用户、商品和时间核对全部 151,254 条交互，再提取标题、品牌、类别与描述。MovieLens 使用 `item2newid.json` 将电影原始编号映射到交互表编号，文本由片名和类型组成。[Amazon 2014](https://snap.stanford.edu/data/amazon/productGraph/) 与 [MovieLens 1M](https://grouplens.org/datasets/movielens/1m/)
 
-其中 V 是词表大小，ϵ 为 label smoothing 系数。训练损失仍是 token-level 交叉熵，但用 y′替代 one-hot，并忽略 PAD token。本实验固定其余训练设置不变，仅取 ϵ∈{0,0.1,0.2} 做三个对比实验。
-实验结果（如下图）表明，设置 `epsilon=0.2` 能在 Grocery 数据集上带来一定的性能提升且训练收敛速度更快。
-![改进模型效果](./docs/_static/smoothing_comparison.png)
+```bash
+amazon=https://snap.stanford.edu/data/amazon/productGraph/categoryFiles
+mkdir -p "$grocery/raw"
+for file in reviews_Grocery_and_Gourmet_Food_5.json.gz meta_Grocery_and_Gourmet_Food.json.gz; do
+    curl -fL "$amazon/$file" -o "$grocery/raw/$file"
+done
+curl -fL https://files.grouplens.org/datasets/movielens/ml-1m.zip -o data/MovieLens_1M/ml-1m.zip
+python -m zipfile -e data/MovieLens_1M/ml-1m.zip data/MovieLens_1M
 
-## 📊 实验结果
+python src/prepare_tiger_item_text.py --dataset_dir "$grocery" \
+    --reviews "$grocery/raw/reviews_Grocery_and_Gourmet_Food_5.json.gz" \
+    --metadata "$grocery/raw/meta_Grocery_and_Gourmet_Food.json.gz"
+python src/prepare_tiger_item_text.py --dataset_dir "$movie" \
+    --movies data/MovieLens_1M/ml-1m/movies.dat
+```
 
-我们在 **Amazon Grocery** (稀疏) 和 **MovieLens-1M** (稠密) 数据集上进行了对比实验，此处仅展示前者。
+### 编码与量化
 
-| Dataset | Model | HR@5 | NDCG@5 | HR@10 | NDCG@10 | HR@20 | NDCG@20 | HR@50 | NDCG@50 |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Grocery** | GRU4Rec | 0.3710 | 0.2655 | 0.4763 | 0.2995 | 0.6041 | 0.3317 | 0.8187 | 0.3743 |
-| | SASRec | 0.3729 | 0.2726 | 0.4684 | 0.3032 | 0.5763 | 0.3304 | 0.7810 | 0.3708 |
-| | TIGER | **0.3934** | **0.2973** | **0.4855** | **0.3270** | **0.6016** | **0.3562** | **0.7938** | **0.3942** |
+先下载 [Sentence-T5 Base 固定版本](https://huggingface.co/sentence-transformers/sentence-t5-base/tree/fc5d4628481afbbaaacd7af6bb07cf9d3865f781)。编码器从本地加载分词器、主模型和 `2_Dense` 投影层。`huggingface_hub` 随 Transformers 安装。
 
-**结论：** TIGER 在具有丰富语义且交互稀疏的场景下（Grocery）表现出 SOTA 性能，验证了语义索引的有效性。
+```bash
+python - <<'PY'
+from huggingface_hub import snapshot_download
 
+snapshot_download(
+    "sentence-transformers/sentence-t5-base",
+    revision="fc5d4628481afbbaaacd7af6bb07cf9d3865f781",
+    local_dir="pretrained/sentence-t5-base",
+    allow_patterns=["*.json", "model.safetensors", "2_Dense/model.safetensors"],
+)
+PY
 
-## 🔗 引用
+for dir in "$grocery" "$movie"; do
+    python src/encode_tiger_items.py --dataset_dir "$dir" \
+        --model_dir pretrained/sentence-t5-base --max_tokens 128
+    python src/train_tiger_codes.py --embeddings "$dir/item_embeddings.npy" \
+        --output "$dir/item_codes_rqvae.npy" --epochs 100 --batch_size 512 --seed 0
+done
+```
 
-如果本项目对您的研究有帮助，请引用原始论文与 ReChorus 框架：
+每套数据依次生成 `item_texts.csv`、`item_embeddings.npy` 和 `item_codes_rqvae.npy`。编码器输出 768 维向量。RQ-VAE 对中心化和统一缩放后的向量做三级残差量化，每级 256 个码字，第四位用于区分前三位相同的物品。
 
-```bibtex
-@inproceedings{rajput2023recommender,
-  title={Recommender Systems with Generative Retrieval},
-  author={Rajput, Shashank and Mehta, Nikhil and Singh, Anima and others},
-  booktitle={Advances in Neural Information Processing Systems},
-  year={2023}
-}
+编码数组第 0 行为填充，第 i 行对应 `item_id=i`。Grocery 的预期形状为 `(8714, 4)`，MovieLens 为 `(3126, 4)`。量化脚本要求输出路径尚不存在。重新训练量化器时使用新的输出路径，并在训练命令中指定对应文件。
 
-@article{wang2020rechorus,
-  title={ReChorus: A Comprehensive Learning Framework for Recommendation},
-  author={Wang, Chenyang and others},
-  journal={arXiv preprint arXiv:2005.13602},
-  year={2020}
+## 4. 训练与评估
+
+在 `RecTIGER/` 下定义以下 Bash 函数。每次调用都新建一个输出目录。`--regenerate 1` 会重建数据读取器缓存，同一数据集的实验请按顺序运行。
+
+```bash
+run_model() {
+    local model=$1 dataset=$2 run_dir
+    shift 2
+    mkdir -p runs
+    run_dir=$(mktemp -d "runs/$model-${dataset##*/}-XXXXXX") || return 1
+    echo "$run_dir"
+    python src/main.py --model_name "$model" --dataset "$dataset" --path data \
+        --gpu 0 --num_workers 0 --regenerate 1 --random_seed 0 \
+        --epoch 50 --early_stop 8 --batch_size 128 --eval_batch_size 8 \
+        --history_max 20 --test_all 0 --topk 5,10 --metric NDCG,HR \
+        --main_metric NDCG@10 --save_final_results 0 \
+        --log_file "$run_dir/train.log" --model_path "$run_dir/model.pt" "$@"
 }
 ```
 
-## 📄 许可证
+先跑一组 Grocery 上的 SASRec 验证环境，或直接使用下方循环跑全部六组。
 
-本项目遵循 MIT License。详情请参阅 [LICENSE](./LICENSE) 文件。
+```bash
+run_model SASRec Grocery_and_Gourmet_Food
+```
+
+```bash
+for dataset in Grocery_and_Gourmet_Food MovieLens_1M/ML_1MTOPK; do
+    run_model SASRec "$dataset" || break
+    run_model GRU4Rec "$dataset" || break
+    run_model TIGER "$dataset" --tiger_code_path item_codes_rqvae.npy \
+        --save_converted_codes 0 --max_len 80 || break
+done
+```
+
+每条历史最多取 20 件物品，TIGER 对应 80 个词元。`--tiger_code_path` 相对于各自的数据集目录解析。显式传入该参数可以在文件缺失时立即报错，避免误用调试编码。三种模型均使用 Adam，学习率为 0.001。
+
+## 5. 核对结果
+
+每个运行目录下的 `model.pt` 是按验证集 NDCG@10 保存的模型，`train.log` 记录训练过程。用以下命令提取最佳轮次及最终测试指标。
+
+```bash
+grep -H -E 'Best Iter\(dev\)|Test After Training' runs/*/train.log
+```
+
+对照[首页结果表](../README.md)时，请按指标名称读取数值。`Epoch` 行中的 `dev` 是验证结果，`Test After Training` 是加载最佳模型后计算的测试结果。日志开头的 `Test Before Training` 对应随机初始化的模型。
