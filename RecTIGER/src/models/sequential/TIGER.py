@@ -53,10 +53,19 @@ class TIGER(SequentialModel):
         parser.add_argument('--dropout_rate', type=float, default=0.1)
         parser.add_argument('--feed_forward_proj', type=str, default='relu')
 
-        # ===== Small improvement for the course project: Label Smoothing =====
-        # eps=0.0 keeps the original training objective.
+        # Optional label smoothing for seq2seq token cross-entropy (0.0 disables).
         parser.add_argument('--label_smoothing', type=float, default=0.0,
                             help='Label smoothing epsilon for seq2seq token loss (0.0 disables).')
+        parser.add_argument('--compact_vocab', type=int, default=1,
+                            help='If 1, keep compact semantic-ID vocabulary instead of expanding to n_items+1.')
+        parser.add_argument('--preserve_t5_init', type=int, default=1,
+                            help='If 1, preserve HuggingFace T5 native initialization instead of BaseModel.init_weights.')
+        parser.add_argument('--cache_encoder_in_eval', type=int, default=1,
+                            help='If 1, encode each user history once and reuse encoder outputs across candidates.')
+        parser.add_argument('--use_user_id', type=int, default=0,
+                            help='If 1, prepend a hashed user-ID token to history (TIGER paper Sec 3.2).')
+        parser.add_argument('--num_user_tokens', type=int, default=2000,
+                            help='Number of hashed user-ID token buckets when --use_user_id=1.')
 
         return SequentialModel.parse_model_args(parser)
 
@@ -81,6 +90,10 @@ class TIGER(SequentialModel):
         # num_codebooks: number of codebooks per item (default 4 in generate_code.py)
         self.codebook_k = getattr(args, 'codebook_k', 256)
         self.num_codebooks = getattr(args, 'num_codebooks', 4)
+        self.use_user_id = bool(getattr(args, 'use_user_id', 0))
+        self.num_user_tokens = int(getattr(args, 'num_user_tokens', 2000))
+        self.user_token_offset = self.codebook_k * self.num_codebooks + 1
+        self._item_code_tensor = None
 
         # Try to prepare item_codes now if possible: prefer corpus.item_codes, then tiger_code_path
         try:
@@ -181,18 +194,22 @@ class TIGER(SequentialModel):
         except Exception:
             pass
 
-        # Try to ensure vocab covers item ids if we fallback to item-id tokens
+        # Only enlarge vocab to cover raw item IDs when semantic codes are absent
+        # (or when --compact_vocab 0 is explicitly set for legacy ablation).
         try:
             n_items = int(getattr(self.corpus, 'n_items', 0))
         except Exception:
             n_items = 0
-        if n_items and getattr(self.args, 'vocab_size', 0) < n_items + 1:
-            self.args.vocab_size = n_items + 1
+        has_codes = hasattr(self.corpus, 'item_codes') and getattr(self.corpus, 'item_codes', None) is not None
+        if n_items and (not has_codes or not getattr(self.args, 'compact_vocab', 1)):
+            if getattr(self.args, 'vocab_size', 0) < n_items + 1:
+                self.args.vocab_size = n_items + 1
 
         # Define model params (may require transformers; errors will be logged)
         try:
             self._define_params()
-            self.apply(self.init_weights)
+            if not getattr(self.args, 'preserve_t5_init', 1):
+                self.apply(self.init_weights)
         except Exception as e:
             logging.warning('TIGER: _define_params failed or transformers not available: %s', e)
             self.model = None
@@ -281,35 +298,35 @@ class TIGER(SequentialModel):
 
             batch_size = input_ids.shape[0]
             n_cands = item_ids.shape[1]
+            pad = self.pad_token_id
 
             # Build labels (decoder target token ids) for all candidates
-            all_codes = []
-            max_len_tgt = 0
-            for b in range(batch_size):
-                for k in range(n_cands):
-                    try:
-                        iid = int(item_ids[b, k].item())
-                    except Exception:
-                        iid = int(item_ids[b, k])
-                    # get code mapping from corpus if available, else treat item id as single token
-                    try:
-                        code = self.corpus.item_codes[iid]
-                    except Exception:
-                        code = [iid]
-                    code_list = [int(x) for x in code] if hasattr(code, '__iter__') and not isinstance(code, (str, bytes)) else [int(code)]
-                    all_codes.append(code_list)
-                    if len(code_list) > max_len_tgt:
-                        max_len_tgt = len(code_list)
+            code_table = self._get_item_code_tensor(self.model.device)
+            if code_table is not None and item_ids.min().item() >= 0 and item_ids.max().item() < code_table.shape[0]:
+                labels = code_table[item_ids.long()].view(batch_size * n_cands, -1)
+            else:
+                all_codes = []
+                max_len_tgt = 0
+                for b in range(batch_size):
+                    for k in range(n_cands):
+                        try:
+                            iid = int(item_ids[b, k].item())
+                        except Exception:
+                            iid = int(item_ids[b, k])
+                        try:
+                            code = self.corpus.item_codes[iid]
+                        except Exception:
+                            code = [iid]
+                        code_list = [int(x) for x in code] if hasattr(code, '__iter__') and not isinstance(code, (str, bytes)) else [int(code)]
+                        all_codes.append(code_list)
+                        if len(code_list) > max_len_tgt:
+                            max_len_tgt = len(code_list)
 
-            # pad target codes
-            pad = self.pad_token_id
-            labels = torch.full((batch_size * n_cands, max_len_tgt), pad, dtype=torch.long, device=self.model.device)
-            for idx, code in enumerate(all_codes):
-                labels[idx, :len(code)] = torch.tensor(code, dtype=torch.long, device=self.model.device)
+                labels = torch.full((batch_size * n_cands, max_len_tgt), pad, dtype=torch.long, device=self.model.device)
+                for idx, code in enumerate(all_codes):
+                    labels[idx, :len(code)] = torch.tensor(code, dtype=torch.long, device=self.model.device)
 
-            # repeat history for each candidate
             seq_in_len = input_ids.shape[1]
-            hist_rep = input_ids.unsqueeze(1).expand(-1, n_cands, -1).contiguous().view(batch_size * n_cands, seq_in_len)
             if attention_mask is not None:
                 attn_rep = attention_mask.unsqueeze(1).expand(-1, n_cands, -1).contiguous().view(batch_size * n_cands, seq_in_len)
             else:
@@ -317,7 +334,21 @@ class TIGER(SequentialModel):
 
             self.model.eval()
             with torch.no_grad():
-                outputs = self.model(input_ids=hist_rep, attention_mask=attn_rep, labels=labels)
+                if getattr(self.args, 'cache_encoder_in_eval', 1):
+                    from transformers.modeling_outputs import BaseModelOutput
+                    enc_out = self.model.encoder(input_ids=input_ids, attention_mask=attention_mask)
+                    enc_hidden = enc_out.last_hidden_state
+                    enc_rep = enc_hidden.unsqueeze(1).expand(-1, n_cands, -1, -1).contiguous().view(
+                        batch_size * n_cands, seq_in_len, enc_hidden.shape[-1]
+                    )
+                    outputs = self.model(
+                        encoder_outputs=BaseModelOutput(last_hidden_state=enc_rep),
+                        attention_mask=attn_rep,
+                        labels=labels,
+                    )
+                else:
+                    hist_rep = input_ids.unsqueeze(1).expand(-1, n_cands, -1).contiguous().view(batch_size * n_cands, seq_in_len)
+                    outputs = self.model(input_ids=hist_rep, attention_mask=attn_rep, labels=labels)
                 logits = outputs.logits  # (batch*n_cands, tgt_len, vocab)
 
                 # compute token-wise log-probabilities
@@ -344,15 +375,36 @@ class TIGER(SequentialModel):
         gen = gen.view(batch_size, num_beams, -1)
         return {'prediction': gen}
 
+    def _get_item_code_tensor(self, device):
+        if self._item_code_tensor is not None:
+            if self._item_code_tensor.device != device:
+                self._item_code_tensor = self._item_code_tensor.to(device)
+            return self._item_code_tensor
+        item_codes = getattr(self.corpus, 'item_codes', None)
+        if item_codes is None or len(item_codes) == 0:
+            return None
+        try:
+            first = item_codes[0]
+            if not (hasattr(first, '__iter__') and not isinstance(first, (str, bytes))):
+                return None
+            code_len = len(first)
+            if code_len == 0 or any(len(r) != code_len for r in item_codes):
+                return None
+            self._item_code_tensor = torch.tensor(item_codes, dtype=torch.long, device=device)
+            return self._item_code_tensor
+        except Exception:
+            return None
+
     def _define_params(self):
         from transformers import T5ForConditionalGeneration, T5Config
         args = self.args
 
-        # If item_codes are present in corpus, enlarge vocab if required
+        # If item_codes are present in corpus, ensure vocab covers all semantic ID tokens
+        # (and hashed user-ID tokens when --use_user_id=1).
+        max_tok = -1
         try:
             if hasattr(self.corpus, 'item_codes') and getattr(self.corpus, 'item_codes', None) is not None:
                 all_codes = self.corpus.item_codes
-                max_tok = -1
                 for c in all_codes:
                     try:
                         if hasattr(c, '__iter__') and not isinstance(c, (str, bytes)):
@@ -363,10 +415,19 @@ class TIGER(SequentialModel):
                             max_tok = mc
                     except Exception:
                         continue
-                if max_tok >= 0 and getattr(args, 'vocab_size', 0) <= max_tok:
-                    args.vocab_size = int(max_tok + 1)
         except Exception:
             pass
+        base_item_vocab = int(self.codebook_k * self.num_codebooks + 1)
+        if max_tok >= 0:
+            self.user_token_offset = max(int(max_tok + 1), base_item_vocab)
+            required_vocab = max(int(max_tok + 1), base_item_vocab)
+        else:
+            self.user_token_offset = base_item_vocab
+            required_vocab = int(getattr(args, 'vocab_size', base_item_vocab))
+        if self.use_user_id:
+            required_vocab = max(required_vocab, self.user_token_offset + self.num_user_tokens)
+        if getattr(args, 'vocab_size', 0) < required_vocab:
+            args.vocab_size = required_vocab
 
         t5config = T5Config(
             num_layers=args.num_layers,
@@ -465,10 +526,13 @@ class TIGER(SequentialModel):
                 else:
                     history_tokens.append(int(code))
 
-            # truncate/pad to max_len (left pad)
+            # truncate/pad to max_len (left pad); optionally prepend hashed user-ID token
             history_tokens = history_tokens[-model.max_len:]
             pad_len = model.max_len - len(history_tokens)
-            if pad_len > 0:
+            if getattr(model, 'use_user_id', False):
+                user_tok = model.user_token_offset + (int(feed['user_id']) % model.num_user_tokens)
+                history_tokens = [model.pad_token_id] * pad_len + [user_tok] + history_tokens
+            elif pad_len > 0:
                 history_tokens = [model.pad_token_id] * pad_len + history_tokens
 
             # target: first column of item_id is the positive target item

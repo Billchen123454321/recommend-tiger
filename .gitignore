@@ -29,6 +29,8 @@ id_ed25519
 !/RecTIGER/data/README.md
 !/RecTIGER/data/*/*.ipynb
 /RecTIGER/runs/
+/RecTIGER/pretrained/
+/tiger_experiments/
 *.log
 slurm-*.out
 slurm-*.err

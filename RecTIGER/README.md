@@ -136,6 +136,8 @@ done
 
 每条历史最多取 20 件物品，TIGER 对应 80 个词元。`--tiger_code_path` 相对于各自的数据集目录解析。显式传入该参数可以在文件缺失时立即报错，避免误用调试编码。三种模型均使用 Adam，学习率为 0.001。
 
+`TIGER.py` 默认开启对齐原论文的三处修复（`--compact_vocab 1 --preserve_t5_init 1 --cache_encoder_in_eval 1`）；如需复现上游原版基线行为，可显式传入 `--compact_vocab 0 --preserve_t5_init 0 --cache_encoder_in_eval 0`；如需开启原论文第 3.2 节的哈希用户 ID 前缀词元消融，可追加 `--use_user_id 1 --num_user_tokens 2000`。
+
 ## 5. 核对结果
 
 每个运行目录下的 `model.pt` 是按验证集 NDCG@10 保存的模型，`train.log` 记录训练过程。用以下命令提取最佳轮次及最终测试指标。
