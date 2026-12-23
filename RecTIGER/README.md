@@ -1,4 +1,4 @@
-# 在 ReChorus 中复现六组序列推荐实验
+# 在 ReChorus 中复现八组序列推荐实验
 
 [实验结果与验证曲线](../README.md)　[Windows PowerShell 命令](RECHORUS-运行说明.md)
 
@@ -7,7 +7,7 @@
 ## 1. 安装环境
 
 ```bash
-git clone https://github.com/Billchen123454321/recommend-tiger.git
+git clone --branch main https://github.com/Billchen123454321/recommend-tiger.git
 cd recommend-tiger/RecTIGER
 python3.11 -m venv .venv
 source .venv/bin/activate
@@ -17,7 +17,7 @@ python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
 
 后续工作目录均为 `RecTIGER/`。依赖文件适用于 Python 3.11 或 3.12。使用 GPU 时，最后一条命令应显示 `True`。CPU 也能运行，逐个候选计算 TIGER 分数会耗时较长。
 
-正式训练使用 Python 3.12.7、PyTorch 2.5.1+cu124、Transformers 4.57.1、NumPy 2.2.6、pandas 2.3.2、SciPy 1.16.3 和 scikit-learn 1.7.2。若要匹配服务器环境，在 Python 3.12 虚拟环境中用下列命令替代上面的依赖安装步骤。`requirements.txt` 中的 NumPy 和 pandas 版本较新。
+原版六组 A800 实验使用 Python 3.12.7、PyTorch 2.5.1+cu124、Transformers 4.57.1、NumPy 2.2.6、pandas 2.3.2、SciPy 1.16.3 和 scikit-learn 1.7.2。若要匹配服务器环境，在 Python 3.12 虚拟环境中用下列命令替代上面的依赖安装步骤。`requirements.txt` 中的 NumPy 和 pandas 版本较新。
 
 ```bash
 python -m pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cu124
@@ -101,42 +101,67 @@ done
 
 ## 4. 训练与评估
 
-在 `RecTIGER/` 下定义以下 Bash 函数。每次调用都新建一个输出目录。`--regenerate 1` 会重建数据读取器缓存，同一数据集的实验请按顺序运行。
+在 `RecTIGER/` 下执行。两套数据各运行 SASRec、GRU4Rec、TIGER 原版和 TIGER-Fixed。两版 TIGER 使用同一模型类，下面的函数按实验名设置开关。每次调用都创建独立输出目录。`--regenerate 1` 会重建读取器缓存，请按顺序运行同一数据集的实验。
+
+| 实验名 | 词表紧凑化 / 保留初始化 / 缓存 | 最大轮数 |
+| --- | --- | --- |
+| `SASRec`、`GRU4Rec` | 无 | 50 |
+| `TIGER` | 0 / 0 / 0 | 50 |
+| `TIGER-Fixed` | 1 / 1 / 1 | Grocery 35，MovieLens 50 |
+| `TIGER-UserID`（可选） | 1 / 1 / 1，另加 2,000 桶用户词元 | MovieLens 10 |
 
 ```bash
 run_model() {
-    local model=$1 dataset=$2 run_dir
-    shift 2
-    mkdir -p runs
-    run_dir=$(mktemp -d "runs/$model-${dataset##*/}-XXXXXX") || return 1
+    local variant=$1 dataset=$2 model=$1 epochs=50 fixed=0 user_id=0 run_dir
+    local -a extra=()
+    case "$variant" in
+        SASRec|GRU4Rec) ;;
+        TIGER|TIGER-Fixed|TIGER-UserID)
+            model=TIGER
+            if [[ $variant != TIGER ]]; then fixed=1; fi
+            if [[ $variant == TIGER-Fixed && $dataset == Grocery_and_Gourmet_Food ]]; then
+                epochs=35
+            elif [[ $variant == TIGER-UserID ]]; then
+                epochs=10
+                user_id=1
+            fi
+            extra=(--tiger_code_path item_codes_rqvae.npy --save_converted_codes 0
+                   --max_len 80 --compact_vocab "$fixed" --preserve_t5_init "$fixed"
+                   --cache_encoder_in_eval "$fixed" --use_user_id "$user_id" --num_user_tokens 2000)
+            ;;
+        *) echo "Unknown variant: $variant" >&2; return 2 ;;
+    esac
+    mkdir -p runs || return 1
+    run_dir=$(mktemp -d "runs/$variant-${dataset##*/}-XXXXXX") || return 1
     echo "$run_dir"
     python src/main.py --model_name "$model" --dataset "$dataset" --path data \
         --gpu 0 --num_workers 0 --regenerate 1 --random_seed 0 \
-        --epoch 50 --early_stop 8 --batch_size 128 --eval_batch_size 8 \
+        --epoch "$epochs" --early_stop 8 --batch_size 128 --eval_batch_size 8 \
         --history_max 20 --test_all 0 --topk 5,10 --metric NDCG,HR \
         --main_metric NDCG@10 --save_final_results 0 \
-        --log_file "$run_dir/train.log" --model_path "$run_dir/model.pt" "$@"
+        --log_file "$run_dir/train.log" --model_path "$run_dir/model.pt" "${extra[@]}"
 }
 ```
 
-先跑一组 Grocery 上的 SASRec 验证环境，或直接使用下方循环跑全部六组。
-
-```bash
-run_model SASRec Grocery_and_Gourmet_Food
-```
+运行首页的八组实验。只跑一组时，可直接调用 `run_model TIGER-Fixed Grocery_and_Gourmet_Food`。
 
 ```bash
 for dataset in Grocery_and_Gourmet_Food MovieLens_1M/ML_1MTOPK; do
-    run_model SASRec "$dataset" || break
-    run_model GRU4Rec "$dataset" || break
-    run_model TIGER "$dataset" --tiger_code_path item_codes_rqvae.npy \
-        --save_converted_codes 0 --max_len 80 || break
+    for variant in SASRec GRU4Rec TIGER TIGER-Fixed; do
+        run_model "$variant" "$dataset" || break 2
+    done
 done
 ```
 
-每条历史最多取 20 件物品，TIGER 对应 80 个词元。`--tiger_code_path` 相对于各自的数据集目录解析。显式传入该参数可以在文件缺失时立即报错，避免误用调试编码。三种模型均使用 Adam，学习率为 0.001。
+可选的用户 ID 对照单独运行。比较它与 MovieLens 的 TIGER-Fixed 在第 1、10 轮的 `dev` 指标。
 
-`TIGER.py` 默认开启对齐原论文的三处修复（`--compact_vocab 1 --preserve_t5_init 1 --cache_encoder_in_eval 1`）；如需复现上游原版基线行为，可显式传入 `--compact_vocab 0 --preserve_t5_init 0 --cache_encoder_in_eval 0`；如需开启原论文第 3.2 节的哈希用户 ID 前缀词元消融，可追加 `--use_user_id 1 --num_user_tokens 2000`。
+```bash
+run_model TIGER-UserID MovieLens_1M/ML_1MTOPK
+```
+
+所有实验使用 Adam，学习率为 0.001。每条历史最多取 20 件物品，TIGER 对应 80 个词元，开启用户 ID 后再加一个词元。`--tiger_code_path` 相对于数据集目录解析，缺少指定文件时会报错。
+
+直接调用 `src/main.py --model_name TIGER` 时三个开关默认全开。上面函数中的 `TIGER` 显式关闭三项修复以复现原版模型。向量化查表仍可生效，需要测量原版耗时时请使用 [c6a669e](https://github.com/Billchen123454321/recommend-tiger/tree/c6a669e145d200de115197ca22fc2e92a9382e6a) 的完整代码。
 
 ## 5. 核对结果
 
@@ -145,5 +170,7 @@ done
 ```bash
 grep -H -E 'Best Iter\(dev\)|Test After Training' runs/*/train.log
 ```
+
+在两版 TIGER 的日志中核对 `compact_vocab`、`preserve_t5_init`、`cache_encoder_in_eval` 和 `use_user_id`。如果缺少这些参数，请检查是否仍在使用旧版代码。
 
 对照[首页结果表](../README.md)时，请按指标名称读取数值。`Epoch` 行中的 `dev` 是验证结果，`Test After Training` 是加载最佳模型后计算的测试结果。日志开头的 `Test Before Training` 对应随机初始化的模型。

@@ -50,32 +50,58 @@ foreach ($dataset in @($grocery, $movie)) {
 
 ## 统一训练与评估
 
-以下命令按顺序运行六组实验。若只需要一组，将外层循环的集合改成 `@($grocery)` 或 `@($movie)`，并在内层集合中只保留目标模型。每组的日志和权重分别写入 `runs/` 下对应目录的 `train.log` 和 `model.pt`。
+以下命令在 `RecTIGER/` 下运行首页的八组实验。每个数据集各跑四组，每组在 `runs/` 下单独保存 `train.log` 和 `model.pt`。只运行一组时，缩小下方两个循环的列表，例如 `@($grocery)` 和 `@('TIGER-Fixed')`。
+
+两版 TIGER 都使用 `--model_name TIGER`。脚本用 `TIGER` 表示原版，显式关闭三个开关，用 `TIGER-Fixed` 表示默认开启修复的版本。Grocery 修复版上限为 35 轮，其余主实验上限为 50 轮。
 
 ```powershell
 $common = @(
     '--path', 'data', '--gpu', '0', '--num_workers', '0', '--regenerate', '1',
-    '--random_seed', '0', '--epoch', '50', '--early_stop', '8',
+    '--random_seed', '0', '--early_stop', '8',
     '--batch_size', '128', '--eval_batch_size', '8', '--history_max', '20',
     '--test_all', '0', '--topk', '5,10', '--metric', 'NDCG,HR',
     '--main_metric', 'NDCG@10', '--save_final_results', '0'
 )
 $runId = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
+function Invoke-ReChorusExperiment {
+    param(
+        [ValidateSet('SASRec','GRU4Rec','TIGER','TIGER-Fixed','TIGER-UserID')]
+        [string]$Variant,
+        [string]$Dataset
+    )
+    $run = "runs/$runId/$Dataset/$Variant"
+    $model = $Variant
+    $epochs = 50
+    $extra = @()
+    if ($Variant -like 'TIGER*') {
+        $model = 'TIGER'
+        $fixed = [int]($Variant -ne 'TIGER')
+        $userToken = [int]($Variant -eq 'TIGER-UserID')
+        if ($Variant -eq 'TIGER-Fixed' -and $Dataset -eq $grocery) { $epochs = 35 }
+        if ($userToken) { $epochs = 10 }
+        $extra = @(
+            '--tiger_code_path', 'item_codes_rqvae.npy', '--save_converted_codes', '0',
+            '--max_len', '80', '--compact_vocab', $fixed, '--preserve_t5_init', $fixed,
+            '--cache_encoder_in_eval', $fixed, '--use_user_id', $userToken, '--num_user_tokens', '2000'
+        )
+    }
+    & $python src/main.py --dataset $Dataset --model_name $model --epoch $epochs @common @extra `
+        --log_file "$run/train.log" --model_path "$run/model.pt"
+    if ($LASTEXITCODE -ne 0) { throw "训练失败 $Dataset $Variant" }
+}
 foreach ($dataset in @($grocery, $movie)) {
-    foreach ($model in @('SASRec', 'GRU4Rec', 'TIGER')) {
-        $run = "runs/$runId/$dataset/$model"
-        $extra = @()
-        if ($model -eq 'TIGER') {
-            $extra = @('--tiger_code_path', 'item_codes_rqvae.npy',
-                       '--save_converted_codes', '0', '--max_len', '80')
-        }
-        & $python src/main.py --dataset $dataset --model_name $model @common @extra `
-            --log_file "$run/train.log" --model_path "$run/model.pt"
-        if ($LASTEXITCODE -ne 0) { throw "训练失败 $dataset $model" }
+    foreach ($variant in @('SASRec', 'GRU4Rec', 'TIGER', 'TIGER-Fixed')) {
+        Invoke-ReChorusExperiment -Variant $variant -Dataset $dataset
     }
 }
 Get-ChildItem "runs/$runId" -Recurse -Filter train.log |
     Select-String -Pattern 'Best Iter\(dev\)|Test After Training'
 ```
 
-核对日志中的 `Device` 确认实际使用的设备。`Best Iter(dev)` 给出验证集最佳轮次，`Test After Training` 给出最终测试指标。
+如需额外运行 MovieLens 用户 ID 对照，在同一终端执行下列命令。它会在修复版基础上加入 2,000 桶用户词元，最多训练 10 轮。对照时读取两组第 1、10 轮的验证集 NDCG@10。
+
+```powershell
+Invoke-ReChorusExperiment -Variant TIGER-UserID -Dataset $movie
+```
+
+核对日志中的 `Device` 和两版 TIGER 的 `compact_vocab`、`preserve_t5_init`、`cache_encoder_in_eval`、`use_user_id`。如果缺少这些开关，请检查是否仍在使用旧版代码。`Best Iter(dev)` 给出验证集最佳轮次，`Test After Training` 给出最终测试指标。原版测速和当前查表实现的差异见[复现指南](README.md)。
